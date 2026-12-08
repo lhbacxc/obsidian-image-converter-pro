@@ -57,7 +57,7 @@ export class FolderAndFilenameManagement {
         }
 
         // Validate filename template if it's a custom template
-        if (selectedFilenamePreset?.customTemplate) {
+        if (selectedFilenamePreset?.customTemplate && !this.shouldSkipRename(file.name, selectedFilenamePreset)) {
             const filenameValidation = this.variableProcessor.validateTemplate(selectedFilenamePreset.customTemplate, context);
             if (!filenameValidation.valid) {
                 new Notice(`Filename template validation failed: ${filenameValidation.errors.join(', ')}`);
@@ -83,41 +83,14 @@ export class FolderAndFilenameManagement {
             activeFile
         );
 
-        let newFilename: string;
-        let shouldSkipRename = false;
-
-        // Step 2: Handle filename generation based on whether we should skip renaming
         if (selectedFilenamePreset && this.shouldSkipRename(file.name, selectedFilenamePreset)) {
-            // Skip rename case - use the original name without extension
-            newFilename = file.name.substring(0, file.name.lastIndexOf('.'));
-            shouldSkipRename = true; // Set the flag
-
-        } else {
-            // Normal case - generate a new filename according to preset
-            newFilename = await this.generateNewFilename(
-                selectedFilenamePreset,
-                file,
-                activeFile
-            );
+            return { destinationPath: destinationDir, newFilename: file.name };
         }
 
-        // Apply conflict resolution (only if NOT skipping rename)
-        if (!shouldSkipRename) {
-            newFilename = await this.handleNameConflicts(
-                destinationDir,
-                newFilename,
-                selectedFilenamePreset?.conflictResolution || "reuse"
-            );
-        }
-
-        // Step 3: Add the appropriate file extension based on conversion settings
-        newFilename = this.addCorrectExtension(newFilename, file, selectedConversionPreset);
-
-
-        // Step 4: Return both the destination path and final filename
+        const basename = await this.generateNewFilename(selectedFilenamePreset, file, activeFile);
         return {
             destinationPath: destinationDir,
-            newFilename
+            newFilename: this.addCorrectExtension(basename, file, selectedConversionPreset)
         };
     }
 
@@ -327,9 +300,9 @@ export class FolderAndFilenameManagement {
         }
 
         // Increment mode logic
-        if (await this.app.vault.adapter.exists(`${normalizedDestination}/${finalFilename}`)) {
+        if (await this.app.vault.adapter.exists(this.combinePath(normalizedDestination, finalFilename))) {
             let conflictCounter = 1;
-            while (await this.app.vault.adapter.exists(`${normalizedDestination}/${nameWithoutExt}-${conflictCounter}${extension}`)) {
+            while (await this.app.vault.adapter.exists(this.combinePath(normalizedDestination, `${nameWithoutExt}-${conflictCounter}${extension}`))) {
                 conflictCounter++;
             }
             finalFilename = `${nameWithoutExt}-${conflictCounter}${extension}`;
@@ -357,7 +330,7 @@ export class FolderAndFilenameManagement {
             newFilename = await this.validateAndRemoveExtension(newFilename, file);
         } else {
             // Default behavior (e.g., original filename without extension)
-            newFilename = file.name.substring(0, file.name.lastIndexOf("."));
+            newFilename = path.basename(file.name, path.extname(file.name));
         }
 
         return newFilename;
@@ -370,6 +343,9 @@ export class FolderAndFilenameManagement {
         }
 
         const potentialExtension = filename.substring(lastDotIndex + 1).toLowerCase();
+        if (`.${potentialExtension}` === path.extname(file.name).toLowerCase()) {
+            return filename.substring(0, lastDotIndex);
+        }
 
         // Check if the potential extension is supported
         if (this.supportedImageFormats.supportedExtensions.has(potentialExtension)) {
@@ -401,12 +377,9 @@ export class FolderAndFilenameManagement {
         file: File,
         selectedConversionPreset?: ConversionPreset
     ): string {
-        const originalExtension = file.name
-            .substring(file.name.lastIndexOf("."))
-            .toLowerCase();
+        const originalExtension = path.extname(file.name);
 
-        // First check if conversion should be skipped
-        if (selectedConversionPreset && this.shouldSkipConversion(file.name, selectedConversionPreset)) {
+        if (this.shouldPreserveImportedFile(file, selectedConversionPreset)) {
             return `${filename}${originalExtension}`;
         }
 
@@ -536,11 +509,19 @@ export class FolderAndFilenameManagement {
         return this.matchesPatterns(filename, preset.skipConversionPatterns);
     }
 
+    shouldPreserveImportedFile(file: File, preset?: ConversionPreset): boolean {
+        // The image processor renders a single frame. Preserve GIFs and unsupported attachments as-is.
+        return /\.gif$/i.test(file.name) ||
+            file.type === "image/gif" ||
+            !this.supportedImageFormats.isSupported(file.type, file.name) ||
+            (preset !== undefined && this.shouldSkipConversion(file.name, preset));
+    }
+
     shouldSkipRename(
         filename: string,
-        preset: FilenamePreset
+        preset?: FilenamePreset
     ): boolean {
-        return this.matchesPatterns(filename, preset.skipRenamePatterns);
+        return !!preset && this.matchesPatterns(filename, preset.skipRenamePatterns);
     }
 
     matchesPatterns(

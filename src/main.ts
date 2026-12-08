@@ -73,9 +73,6 @@ export default class ImageConverterPlugin extends Plugin {
     // captions
     captionManager?: ImageCaptionManager;
     
-    private processedImage: ArrayBuffer | null = null;
-    private temporaryBuffers: (ArrayBuffer | Blob | null)[] = [];
-
     // 插件自身通过 createBinary 创建的文件路径集合，用于 vault.on('create') 过滤，
     // 避免 create 兜底重复处理插件自己走 drop/paste 路径创建的文件。
     private selfCreatedPaths: Set<string> = new Set();
@@ -524,15 +521,19 @@ export default class ImageConverterPlugin extends Plugin {
         );
     }
 
+    private shouldImportAttachment(filename: string): boolean {
+        // Obsidian creates its own notes, canvases and bases through the same Vault event.
+        return !/\.(md|canvas|base)$/i.test(filename) &&
+            !this.folderAndFilenameManagement.matchesPatterns(filename, this.settings.neverProcessFilenames);
+    }
+
     /**
      * create 事件主入口：四重过滤 → 链接证据确认 → 共享管道处理 → 重命名/写回。
      */
     private async handleFileCreated(file: TFile) {
         try {
-            // 过滤1：必须是支持的图片文件，且不在 neverProcess 模式中
-            if (!(file instanceof TFile)) return;
-            if (!this.supportedImageFormats.isSupported(undefined, file.name)) return;
-            if (this.folderAndFilenameManagement.matchesPatterns(file.name, this.settings.neverProcessFilenames)) return;
+            // 过滤1：排除 Obsidian 文档及全局排除项，其他附件可进入重命名流程。
+            if (!(file instanceof TFile) || !this.shouldImportAttachment(file.name)) return;
 
             // 过滤2：排除同步工具（git/syncthing/remotely-save 等）创建的文件
             if (this.isSyncPath(file.path)) return;
@@ -544,8 +545,9 @@ export default class ImageConverterPlugin extends Plugin {
             }
 
             // 防并发：同一文件处理中则跳过
-            if (this.processingPaths.has(file.path)) return;
-            this.processingPaths.add(file.path);
+            const originalPath = file.path;
+            if (this.processingPaths.has(originalPath)) return;
+            this.processingPaths.add(originalPath);
             try {
                 // 过滤4（链接证据）：当前活动笔记是否引用该文件？
                 // 只有"用户主动插入"才会在笔记中出现指向新文件的链接，
@@ -571,12 +573,14 @@ export default class ImageConverterPlugin extends Plugin {
                     selectedFolderPreset
                 } = await this.getSelectedPresets();
 
-                // 读二进制 → 构造 File 壳（determineDestination 依赖 File 的 name/type）
+                if (this.folderAndFilenameManagement.shouldSkipRename(file.name, selectedFilenamePreset)) return;
+
+                // 读取原始字节供文件名模板和转换使用。
                 const fileBuffer = await this.app.vault.readBinary(file);
-                const originalSize = fileBuffer.byteLength;
-                const fileShell = new File([fileBuffer], file.name, {
-                    type: this.supportedImageFormats.getMimeTypeFromCache(file) ?? 'image/png'
-                });
+                const mimeType = this.supportedImageFormats.isSupported(undefined, file.name)
+                    ? await this.supportedImageFormats.getMimeTypeFromFile(new Blob([fileBuffer]))
+                    : "unknown";
+                const fileShell = new File([fileBuffer], file.name, { type: mimeType === "unknown" ? "" : mimeType });
 
                 // 共享管道：determineDestination 计算目标路径与文件名
                 let destinationPath: string;
@@ -596,6 +600,18 @@ export default class ImageConverterPlugin extends Plugin {
                     return;
                 }
 
+                const initialPath = this.folderAndFilenameManagement.combinePath(destinationPath, newFilename);
+                if (initialPath !== originalPath && selectedFilenamePreset?.conflictResolution === "increment") {
+                    newFilename = await this.folderAndFilenameManagement.handleNameConflicts(
+                        destinationPath,
+                        newFilename,
+                        "increment"
+                    );
+                }
+                const finalPath = this.folderAndFilenameManagement.combinePath(destinationPath, newFilename);
+                if (finalPath !== originalPath && this.app.vault.getAbstractFileByPath(finalPath)) return;
+                if (!this.validateAttachmentPath(finalPath)) return;
+
                 // 目标目录确保存在
                 try {
                     await this.folderAndFilenameManagement.ensureFolderExists(destinationPath);
@@ -608,51 +624,21 @@ export default class ImageConverterPlugin extends Plugin {
                     }
                 }
 
-                // 文件名冲突：increment 模式递增
-                if (selectedFilenamePreset?.conflictResolution === "increment") {
-                    newFilename = await this.folderAndFilenameManagement.handleNameConflicts(
-                        destinationPath,
-                        newFilename,
-                        "increment"
-                    );
-                }
-                const finalPath = this.folderAndFilenameManagement.combinePath(destinationPath, newFilename);
+                const preserveOriginal = this.folderAndFilenameManagement.shouldPreserveImportedFile(fileShell, selectedConversionPreset);
+                const processedImage = preserveOriginal
+                    ? null
+                    : await this.convertImportedImage(fileShell, selectedConversionPreset);
 
-                // 目标文件已存在且预设为 reuse → 跳过（Obsidian 已建文件并插链接，不重复处理）
-                const existingTarget = this.app.vault.getAbstractFileByPath(finalPath);
-                if (existingTarget && selectedFilenamePreset?.conflictResolution === "reuse") return;
-
-                // 压缩处理
-                this.processedImage = await this.imageProcessor.processImage(
-                    fileShell,
-                    selectedConversionPreset ? selectedConversionPreset.outputFormat : this.settings.outputFormat,
-                    selectedConversionPreset ? selectedConversionPreset.quality / 100 : this.settings.quality / 100,
-                    selectedConversionPreset ? selectedConversionPreset.colorDepth : this.settings.colorDepth,
-                    selectedConversionPreset ? selectedConversionPreset.resizeMode : this.settings.resizeMode,
-                    selectedConversionPreset ? selectedConversionPreset.desiredWidth : this.settings.desiredWidth,
-                    selectedConversionPreset ? selectedConversionPreset.desiredHeight : this.settings.desiredHeight,
-                    selectedConversionPreset ? selectedConversionPreset.desiredLongestEdge : this.settings.desiredLongestEdge,
-                    selectedConversionPreset ? selectedConversionPreset.enlargeOrReduce : this.settings.enlargeOrReduce,
-                    selectedConversionPreset ? selectedConversionPreset.allowLargerFiles : this.settings.allowLargerFiles,
-                    selectedConversionPreset,
-                    this.settings
-                );
-
-                if (finalPath === file.path) {
-                    // 路径未变：直接写回压缩内容（链接无需更新）
-                    await this.app.vault.modifyBinary(file, this.processedImage);
-                } else {
-                    // 路径变化：fileManager.renameFile 会自动更新所有笔记中的引用链接
+                if (finalPath !== originalPath) {
+                    // 交给 Obsidian 更新笔记中的引用。
                     await this.app.fileManager.renameFile(file, finalPath);
-                    const renamedFile = this.app.vault.getAbstractFileByPath(finalPath);
-                    if (renamedFile instanceof TFile) {
-                        await this.app.vault.modifyBinary(renamedFile, this.processedImage);
-                    }
                 }
-                this.showSizeComparisonNotification(originalSize, this.processedImage.byteLength);
+                if (processedImage) {
+                    await this.app.vault.modifyBinary(file, processedImage);
+                    this.showSizeComparisonNotification(fileBuffer.byteLength, processedImage.byteLength);
+                }
             } finally {
-                this.processingPaths.delete(file.path);
-                this.clearMemory();
+                this.processingPaths.delete(originalPath);
             }
         } catch (error) {
             const errorMessage = error instanceof Error ? error.message : String(error);
@@ -683,7 +669,7 @@ export default class ImageConverterPlugin extends Plugin {
     /**
      * 检查活动笔记的 metadataCache 中是否出现指向该文件的链接（链接证据过滤）。
      * 先尝试 getFirstLinkpathDest 精确解析（wikilink/markdown 均支持），
-     * 若解析为空（metadataCache 尚未完成路径解析）则降级为链接文本匹配文件名。
+     * 对尚未解析的链接，仅用完整文件名或明确的 Vault 路径兜底。
      */
     private noteReferencesFile(note: TFile, file: TFile): boolean {
         const cache = this.app.metadataCache.getFileCache(note);
@@ -693,19 +679,18 @@ export default class ImageConverterPlugin extends Plugin {
             ...(cache.embeds ?? [])
         ];
         // 精确解析：getFirstLinkpathDest 能解析出目标文件路径
-        const exactMatch = candidates.some((link) => {
-            const dest = this.app.metadataCache.getFirstLinkpathDest(link.link, note.path);
-            return dest?.path === file.path;
-        });
-        if (exactMatch) return true;
-        // 降级匹配：链接文本中包含该文件名（basename 或完整名）
-        // 用于 metadataCache 尚未完成解析时兜底
         return candidates.some((link) => {
-            const linkText = link.link ?? "";
-            return (
-                (file.basename.length > 0 && linkText.includes(file.basename)) ||
-                linkText.includes(file.name)
-            );
+            const dest = this.app.metadataCache.getFirstLinkpathDest(link.link, note.path);
+            if (dest) return dest.path === file.path;
+
+            const [linkPath] = link.link.split("#", 1);
+            if (linkPath === file.name || linkPath === file.path) return true;
+            try {
+                const decodedPath = decodeURIComponent(linkPath);
+                return decodedPath === file.name || decodedPath === file.path;
+            } catch {
+                return false;
+            }
         });
     }
 
@@ -723,6 +708,8 @@ export default class ImageConverterPlugin extends Plugin {
                     return;
                 }
 
+                if (Array.from(evt.dataTransfer.items ?? []).some(item => item.webkitGetAsEntry?.()?.isDirectory)) return;
+
                 // Get the actual drop position from the mouse event
                 const pos = editor.posAtMouse(evt);
                 if (!pos) {
@@ -736,13 +723,12 @@ export default class ImageConverterPlugin extends Plugin {
                     fileData.push({ name: file.name, type: file.type, file });
                 }
 
-                // Check if we should process these files
-                const hasSupportedFiles = fileData.some(data =>
-                    this.supportedImageFormats.isSupported(data.type, data.name) &&
-                    !this.folderAndFilenameManagement.matchesPatterns(data.name, this.settings.neverProcessFilenames)
-                );
+                // Let Obsidian insert the whole drop when it includes an excluded file.
+                // The Vault listener still handles eligible attachments once linked.
+                const shouldHandleDrop = fileData.length > 0 &&
+                    fileData.every(data => this.shouldImportAttachment(data.name));
 
-                if (hasSupportedFiles) {
+                if (shouldHandleDrop) {
                     evt.preventDefault(); // Prevent default behavior
 
                     // We don't need setTimeout anymore since we're using the drop position
@@ -772,14 +758,11 @@ export default class ImageConverterPlugin extends Plugin {
                 }
 
                 // Check if we should process these items
-                const hasSupportedItems = itemData.some(data =>
-                    data.kind === "file" &&
-                    data.file &&
-                    this.supportedImageFormats.isSupported(data.type, data.file.name) &&
-                    !this.folderAndFilenameManagement.matchesPatterns(data.file.name, this.settings.neverProcessFilenames)
-                );
+                const files = itemData.flatMap(data => data.file ? [data.file] : []);
+                const shouldHandlePaste = files.length > 0 &&
+                    files.every(file => this.shouldImportAttachment(file.name));
 
-                if (hasSupportedItems) {
+                if (shouldHandlePaste) {
                     evt.preventDefault();
                     await this.handlePaste(itemData, editor, cursor);
                 }
@@ -789,7 +772,7 @@ export default class ImageConverterPlugin extends Plugin {
 
     /**
      * 根据 modalBehavior 设置选择转换/文件名/文件夹/链接格式/尺寸预设。
-     * create 兜底路径使用（drop/paste 路径各自内联等价逻辑）。
+     * 命令插入、拖放和粘贴共用。
      */
     private async getSelectedPresets(): Promise<{
         selectedConversionPreset: ConversionPreset;
@@ -871,368 +854,18 @@ export default class ImageConverterPlugin extends Plugin {
         };
     }
 
-    private async handleDrop(fileData: { name: string; type: string; file: File }[], editor: Editor, evt: DragEvent, cursor: EditorPosition) {
-
-        // Step 1: Filter Supported Files
-        // - Filter the incoming `fileData` to keep only the files that are supported by the plugin (using `isSupported`).
-        const supportedFiles = fileData
-            .filter(data => {
-                // console.log(`Dropped file: ${data.name}, file.type: ${data.type}`);
-                return this.supportedImageFormats.isSupported(data.type, data.name)
-            })
-            .map(data => data.file);
-
-        // Step 2: Check for Active File
-        // - Return early if no supported files are found or if there's no active file in the Obsidian workspace.
-        if (supportedFiles.length === 0) return;
-
-        const activeFile = this.app.workspace.getActiveFile();
-        if (!activeFile) {
-            new Notice('No active file detected');
-            return;
-        }
-
-        // Step 3: Map Files to Processing Promises
-        // - Create an array of promises, each responsible for processing one file.
-        // - This allows for sequential processing, avoiding concurrency issues.
-        const filePromises = supportedFiles.map(async (file) => {
-            try {
-                // Check modal behavior setting
-                const { modalBehavior } = this.settings;
-                let showModal = modalBehavior === "always";
-
-                if (modalBehavior === "ask") {
-                    showModal = await new Promise<boolean>((resolve) => {
-                        new ConfirmDialog(
-                            this.app,
-                            "Show Preset Selection Modal?",
-                            "Do you want to select presets for this image?",
-                            "Yes",
-                            () => resolve(true)
-                        ).open();
-                    });
-                }
-
-                let selectedConversionPreset: ConversionPreset;
-                let selectedFilenamePreset: FilenamePreset;
-                let selectedFolderPreset: FolderPreset;
-                let selectedLinkFormatPreset: LinkFormatPreset;
-                let selectedResizePreset: NonDestructiveResizePreset;
-
-                if (showModal) {
-                    // Show the modal and wait for user selection
-                    ({
-                        selectedConversionPreset,
-                        selectedFilenamePreset,
-                        selectedFolderPreset,
-                        selectedLinkFormatPreset,
-                        selectedResizePreset
-                    } = await new Promise<{
-                        selectedConversionPreset: ConversionPreset;
-                        selectedFilenamePreset: FilenamePreset;
-                        selectedFolderPreset: FolderPreset;
-                        selectedLinkFormatPreset: LinkFormatPreset;
-                        selectedResizePreset: NonDestructiveResizePreset;
-                    }>((resolve) => {
-                        new PresetSelectionModal(
-                            this.app,
-                            this.settings,
-                            (conversionPreset, filenamePreset, folderPreset, linkFormatPreset, resizePreset) => {
-                                resolve({
-                                    selectedConversionPreset: conversionPreset,
-                                    selectedFilenamePreset: filenamePreset,
-                                    selectedFolderPreset: folderPreset,
-                                    selectedLinkFormatPreset: linkFormatPreset,
-                                    selectedResizePreset: resizePreset,
-                                });
-                            },
-                            this,
-                            this.variableProcessor
-                        ).open();
-                    }));
-                } else {
-                    // Use default presets from settings using the generic getter
-                    selectedConversionPreset = this.getPresetByName(
-                        this.settings.selectedConversionPreset,
-                        this.settings.conversionPresets,
-                        'Conversion'
-                    );
-
-                    selectedFilenamePreset = this.getPresetByName(
-                        this.settings.selectedFilenamePreset,
-                        this.settings.filenamePresets,
-                        'Filename'
-                    );
-
-                    selectedFolderPreset = this.getPresetByName(
-                        this.settings.selectedFolderPreset,
-                        this.settings.folderPresets,
-                        'Folder'
-                    );
-
-                    selectedLinkFormatPreset = this.getPresetByName(
-                        this.settings.linkFormatSettings.selectedLinkFormatPreset,
-                        this.settings.linkFormatSettings.linkFormatPresets,
-                        'Link Format'
-                    );
-
-                    selectedResizePreset = this.getPresetByName(
-                        this.settings.nonDestructiveResizeSettings.selectedResizePreset,
-                        this.settings.nonDestructiveResizeSettings.resizePresets,
-                        'Resize'
-                    );
-                }
-
-                // Step 3.2: Determine Destination and Filename
-                // - Use the `determineDestination` function to calculate the destination path and new filename for the current file.
-                let destinationPath: string;
-                let newFilename: string;
-
-                try {
-                    ({ destinationPath, newFilename } = await this.folderAndFilenameManagement.determineDestination(
-                        file,
-                        activeFile,
-                        selectedConversionPreset,
-                        selectedFilenamePreset,
-                        selectedFolderPreset
-                    ));
-                } catch (error) {
-                    const errorMessage = error instanceof Error ? error.message : String(error);
-                    console.error("Error determining destination and filename:", errorMessage);
-                    new Notice(`Failed to determine destination or filename for "${file.name}". Check console for details.`);
-                    return; // Resolve this promise (no further processing for this file)
-                }
-
-                // Step 3.3: Handle Filename Conflicts
-                // - Check if a file with the same name already exists at the destination.
-                // - Apply conflict resolution rules based on the selected filename preset (e.g., increment, reuse, or skip).
-                const fullPath = `${destinationPath}/${newFilename}`;
-                let existingFile = this.app.vault.getAbstractFileByPath(fullPath);
-                let skipFurtherProcessing = false;
-
-                if (selectedFilenamePreset && this.folderAndFilenameManagement.shouldSkipRename(file.name, selectedFilenamePreset)) {
-                    new Notice(
-                        `Skipped renaming/conversion of image "${file.name}" due to skip pattern match.`
-                    );
-                    skipFurtherProcessing = true;
-                } else if (selectedFilenamePreset && selectedFilenamePreset.conflictResolution === "increment") {
-                    try {
-                        newFilename = await this.folderAndFilenameManagement.handleNameConflicts(
-                            destinationPath,
-                            newFilename,
-                            "increment"
-                        );
-                        existingFile = this.app.vault.getAbstractFileByPath(
-                            `${destinationPath}/${newFilename}`
-                        );
-                    } catch (error) {
-                        const errorMessage = error instanceof Error ? error.message : String(error);
-                        console.error("Error handling filename conflicts:", errorMessage);
-                        new Notice(`Error incrementing filename for "${file.name}". Check console for details.`);
-                        return; // Resolve this promise
-                    }
-                }
-
-                const newFullPath = this.folderAndFilenameManagement.combinePath(destinationPath, newFilename);
-
-                // Step 3.4: Reject unsafe paths before creating folders or writing the image.
-                if (!this.validateAttachmentPath(newFullPath)) {
-                    return;
-                }
-
-                try {
-                    await this.folderAndFilenameManagement.ensureFolderExists(destinationPath);
-                } catch (error) {
-                    // Ignore "Folder already exists" error, but handle other errors.
-                    const errorMessage = error instanceof Error ? error.message : String(error);
-                    if (!errorMessage.startsWith('Folder already exists')) {
-                        console.error("Error creating folder:", errorMessage);
-                        new Notice(`Failed to create folder "${destinationPath}". Check console for details.`);
-                        return; // Resolve this promise
-                    }
-                }
-
-                // Step 3.5: Process, Reuse, or Skip
-                if (!skipFurtherProcessing) {
-
-                    // Step 3.5.1: Reuse Existing File (if applicable)
-                    // - If a file exists and the preset is set to "reuse," insert a link to the existing file and skip processing.
-                    if (existingFile && selectedFilenamePreset && selectedFilenamePreset.conflictResolution === "reuse") {
-                        try {
-                            await this.insertLinkAtCursorPosition(editor, existingFile.path, cursor, selectedLinkFormatPreset, selectedResizePreset);
-                        } catch (error) {
-                            const errorMessage = error instanceof Error ? error.message : String(error);
-                            console.error("Failed to insert link for reused file:", errorMessage);
-                            new Notice(`Failed to insert link for "${existingFile.name}". Check console for details.`);
-                        }
-                        return; // Resolve this promise
-                    }
-
-
-                    // Step 3.5.2: Check for Skipped Conversion BEFORE Processing
-                    // - Check if the current file matches a skip pattern defined in the selected conversion preset.
-                    // - If it matches, skip the image processing step entirely.
-                    if (selectedConversionPreset && this.folderAndFilenameManagement.shouldSkipConversion(file.name, selectedConversionPreset)) {
-                        new Notice(`Skipped conversion of image "${file.name}" due to skip pattern match in the conversion preset.`);
-
-
-                        // Save the original file directly to the vault without any processing.
-                        // const originalSize = file.size;
-                        const fileBuffer = await file.arrayBuffer();
-                        // Vault.createBinary returns a TFile or throws on failure (no null result).
-                        this.selfCreatedPaths.add(newFullPath);
-                        const tfile = await this.app.vault.createBinary(newFullPath, fileBuffer);
-
-                        // Insert a link to the newly created (but unprocessed) file.
-                        try {
-                            await this.insertLinkAtCursorPosition(editor, tfile.path, cursor, selectedLinkFormatPreset, selectedResizePreset);
-                        } catch (error) {
-                            const errorMessage = error instanceof Error ? error.message : String(error);
-                            console.error("Failed to insert link for skipped conversion:", errorMessage);
-                            new Notice(`Failed to insert link for "${file.name}". Check console for details.`);
-                        }
-
-                    } else {
-                        // Step 3.5.3: Process the Image (ONLY if not skipped)
-                        // - Call the `processImage` function to perform image conversion based on the selected preset or default settings.
-                        try {
-                            const originalSize = file.size;  // Store original size
-                            this.processedImage = await this.imageProcessor.processImage(
-                                file,
-                                selectedConversionPreset
-                                    ? selectedConversionPreset.outputFormat
-                                    : this.settings.outputFormat,
-                                selectedConversionPreset
-                                    ? selectedConversionPreset.quality / 100
-                                    : this.settings.quality / 100,
-                                selectedConversionPreset
-                                    ? selectedConversionPreset.colorDepth
-                                    : this.settings.colorDepth,
-                                selectedConversionPreset
-                                    ? selectedConversionPreset.resizeMode
-                                    : this.settings.resizeMode,
-                                selectedConversionPreset
-                                    ? selectedConversionPreset.desiredWidth
-                                    : this.settings.desiredWidth,
-                                selectedConversionPreset
-                                    ? selectedConversionPreset.desiredHeight
-                                    : this.settings.desiredHeight,
-                                selectedConversionPreset
-                                    ? selectedConversionPreset.desiredLongestEdge
-                                    : this.settings.desiredLongestEdge,
-                                selectedConversionPreset
-                                    ? selectedConversionPreset.enlargeOrReduce
-                                    : this.settings.enlargeOrReduce,
-                                selectedConversionPreset
-                                    ? selectedConversionPreset.allowLargerFiles
-                                    : this.settings.allowLargerFiles,
-                                selectedConversionPreset, // Pass preset to ImageProcessor
-                                this.settings
-                            );
-
-
-                            let tfile: TFile;
-
-                            // Step 3.5.4: Create the Image File in Vault
-                            // - Create the new image file in the Obsidian vault using `createBinary`.
-                            // Show space savings notification
-                            // Check if processed image is larger than original + minimum savings
-                            const minSavingsKB = (typeof (selectedConversionPreset?.minimumCompressionSavingsInKB ?? this.settings.minimumCompressionSavingsInKB) === 'number'
-                                && (selectedConversionPreset?.minimumCompressionSavingsInKB ?? this.settings.minimumCompressionSavingsInKB) >= 0)
-                                ? (selectedConversionPreset?.minimumCompressionSavingsInKB ?? this.settings.minimumCompressionSavingsInKB)
-                                : 30;
-                            const shouldRevertIfLarger = selectedConversionPreset?.revertToOriginalIfLarger
-                                ?? this.settings.revertToOriginalIfLarger;
-
-                            if (shouldRevertIfLarger && this.processedImage.byteLength + (minSavingsKB * 1024) > originalSize) {
-                                // User wants to revert AND processed image is larger
-                                this.showSizeComparisonNotification(originalSize, this.processedImage.byteLength);
-                                new Notice(`Using original image for "${file.name}" because size reduction was less than ${minSavingsKB} KB.`);
-
-                                const fileBuffer = await file.arrayBuffer();
-                                this.selfCreatedPaths.add(newFullPath);
-                                tfile = await this.app.vault.createBinary(newFullPath, fileBuffer);
-                            } else {
-                                // Processed image is smaller OR user doesn't want to revert
-                                this.showSizeComparisonNotification(originalSize, this.processedImage.byteLength);
-                                this.selfCreatedPaths.add(newFullPath);
-                                tfile = await this.app.vault.createBinary(newFullPath, this.processedImage);
-                            }
-
-                            // Step 3.5.5: Insert Link into Editor
-                            // - Insert the Markdown link to the newly created image file into the editor at the current cursor position.
-                            try {
-                                await this.insertLinkAtCursorPosition(editor, tfile.path, cursor, selectedLinkFormatPreset, selectedResizePreset);
-                            } catch (error) {
-                                const errorMessage = error instanceof Error ? error.message : String(error);
-                                console.error("Failed to insert link after processing:", errorMessage);
-                                new Notice(`Failed to insert link for "${file.name}". Check console for details.`);
-                            }
-                        } catch (error) {
-                            // Step 3.5.6: Handle Image Processing Errors
-                            // - Catch and display errors that occur during image processing.
-                            const errorMessage = error instanceof Error ? error.message : String(error);
-                            console.error("Image processing failed:", errorMessage);
-                            if (error instanceof Error) {
-                                if (error.message.includes("File already exists")) {
-                                    new Notice(`Failed to process image: File "${newFilename}" already exists.`);
-                                } else if (error.message.includes("Invalid input file type")) {
-                                    new Notice(`Failed to process image: Invalid input file type for "${file.name}".`);
-                                } else {
-                                    new Notice(`Failed to process image "${file.name}": ${error.message}. Check console for details.`);
-                                }
-                            } else {
-                                new Notice(`Failed to process image "${file.name}". Check console for details.`);
-                            }
-                            return; // Resolve this promise
-                        } finally {
-                            // Clear memory after processing
-                            this.clearMemory();
-                        }
-                    }
-                } else {
-                    // Step 3.6: Handle Skipped Processing
-                    // - If further processing is skipped due to filename conflict resolution, insert a link to an existing file (if applicable).
-                    if (existingFile) {
-                        try {
-                            await this.insertLinkAtCursorPosition(editor, existingFile.path, cursor, selectedLinkFormatPreset, selectedResizePreset);
-                        } catch (error) {
-                            const errorMessage = error instanceof Error ? error.message : String(error);
-                            console.error("Failed to insert link for skipped processing:", errorMessage);
-                            new Notice(`Failed to insert link for "${existingFile.name}". Check console for details.`);
-                        }
-                    }
-                }
-            } catch (error) {
-                // Step 3.7: Handle Unexpected Errors
-                // - Catch and display any other unexpected errors that might occur.
-                const errorMessage = error instanceof Error ? error.message : String(error);
-                console.error("An unexpected error occurred:", errorMessage);
-                new Notice('An unexpected error occurred. Check console for details.');
-            }
-        });
-
-        // Step 4: Wait for All Promises to Complete
-        // - Use `Promise.all` to wait for all the file processing promises to settle (either fulfilled or rejected).
-        await Promise.all(filePromises);
-        
-        if (this.settings.enableImageCaptions) {
-            this.captionManager?.refresh();
-        }
+    private async handleDrop(fileData: { name: string; type: string; file: File }[], editor: Editor, _evt: DragEvent, cursor: EditorPosition) {
+        await this.importEditorAttachments(fileData.map(data => data.file), editor, cursor);
     }
 
     private async handlePaste(itemData: { kind: string; type: string; file: File | null }[], editor: Editor, cursor: EditorPosition) {
-        // Step 1: Filter Supported Image Files
-        // - Filter the pasted `itemData` to keep only supported image files.
-        const supportedFiles = itemData
-            .filter(data => data.kind === "file" && data.file &&
-                this.supportedImageFormats.isSupported(data.type, data.file.name))
-            .map(data => data.file!)
-            .filter((file): file is File => file !== null);
+        const files = itemData.flatMap(data => data.kind === 'file' && data.file ? [data.file] : []);
+        await this.importEditorAttachments(files, editor, cursor);
+    }
 
-        // Step 2: Check for Active File
-        // - Return early if no supported files are found or if there's no active file.
-        if (supportedFiles.length === 0) return;
+    private async importEditorAttachments(files: File[], editor: Editor, cursor: EditorPosition) {
+        const attachments = files.filter(file => this.shouldImportAttachment(file.name));
+        if (attachments.length === 0) return;
 
         const activeFile = this.app.workspace.getActiveFile();
         if (!activeFile) {
@@ -1240,330 +873,96 @@ export default class ImageConverterPlugin extends Plugin {
             return;
         }
 
-        // Step 3: Map Files to Processing Promises
-        // - Create an array of promises, each responsible for processing one pasted file.
-        const filePromises = supportedFiles.map(async (file) => {
-            // Check modal behavior setting
-            const { modalBehavior } = this.settings;
-            let showModal = modalBehavior === "always";
-
-            if (modalBehavior === "ask") {
-                showModal = await new Promise<boolean>((resolve) => {
-                    new ConfirmDialog(
-                        this.app,
-                        "Show Preset Selection Modal?",
-                        "Do you want to select presets for this image?",
-                        "Yes",
-                        () => resolve(true)
-                    ).open();
-                });
-            }
-
-            let selectedConversionPreset: ConversionPreset;
-            let selectedFilenamePreset: FilenamePreset;
-            let selectedFolderPreset: FolderPreset;
-            let selectedLinkFormatPreset: LinkFormatPreset;
-            let selectedResizePreset: NonDestructiveResizePreset;
-
-            if (showModal) {
-                // Show the modal and wait for user selection
-                ({
+        // Resolve conflicts against files written earlier in the same batch.
+        for (const file of attachments) {
+            try {
+                const {
                     selectedConversionPreset,
                     selectedFilenamePreset,
                     selectedFolderPreset,
                     selectedLinkFormatPreset,
                     selectedResizePreset
-                } = await new Promise<{
-                    selectedConversionPreset: ConversionPreset;
-                    selectedFilenamePreset: FilenamePreset;
-                    selectedFolderPreset: FolderPreset;
-                    selectedLinkFormatPreset: LinkFormatPreset;
-                    selectedResizePreset: NonDestructiveResizePreset;
-                }>((resolve) => {
-                    new PresetSelectionModal(
-                        this.app,
-                        this.settings,
-                        (conversionPreset, filenamePreset, folderPreset, linkFormatPreset, resizePreset) => {
-                            resolve({
-                                selectedConversionPreset: conversionPreset,
-                                selectedFilenamePreset: filenamePreset,
-                                selectedFolderPreset: folderPreset,
-                                selectedLinkFormatPreset: linkFormatPreset,
-                                selectedResizePreset: resizePreset,
-                            });
-                        },
-                        this,
-                        this.variableProcessor
-                    ).open();
-                }));
-            } else {
-                // Use default presets from settings using the generic getter
-                selectedConversionPreset = this.getPresetByName(
-                    this.settings.selectedConversionPreset,
-                    this.settings.conversionPresets,
-                    'Conversion'
+                } = await this.getSelectedPresets();
+
+                const isImage = this.supportedImageFormats.isSupported(file.type, file.name);
+                const skipRename = this.folderAndFilenameManagement.shouldSkipRename(file.name, selectedFilenamePreset);
+                const preserveOriginal = skipRename || this.folderAndFilenameManagement.shouldPreserveImportedFile(file, selectedConversionPreset);
+                const result = await this.folderAndFilenameManagement.determineDestination(
+                    file, activeFile, selectedConversionPreset, selectedFilenamePreset, selectedFolderPreset
                 );
+                const { destinationPath } = result;
+                const conflictMode = skipRename ? 'increment' : selectedFilenamePreset?.conflictResolution;
+                const newFilename = conflictMode === 'increment'
+                    ? await this.folderAndFilenameManagement.handleNameConflicts(destinationPath, result.newFilename, 'increment')
+                    : result.newFilename;
+                const newPath = this.folderAndFilenameManagement.combinePath(destinationPath, newFilename);
+                if (!this.validateAttachmentPath(newPath)) continue;
 
-                selectedFilenamePreset = this.getPresetByName(
-                    this.settings.selectedFilenamePreset,
-                    this.settings.filenamePresets,
-                    'Filename'
-                );
-
-                selectedFolderPreset = this.getPresetByName(
-                    this.settings.selectedFolderPreset,
-                    this.settings.folderPresets,
-                    'Folder'
-                );
-
-                selectedLinkFormatPreset = this.getPresetByName(
-                    this.settings.linkFormatSettings.selectedLinkFormatPreset,
-                    this.settings.linkFormatSettings.linkFormatPresets,
-                    'Link Format'
-                );
-
-                selectedResizePreset = this.getPresetByName(
-                    this.settings.nonDestructiveResizeSettings.selectedResizePreset,
-                    this.settings.nonDestructiveResizeSettings.resizePresets,
-                    'Resize'
-                );
-            }
-            // Step 3.2: Determine Destination and Filename
-            // - Calculate the destination path and new filename for the current file.
-            try {
-                let destinationPath: string;
-                let newFilename: string;
-
-                try {
-                    ({ destinationPath, newFilename } = await this.folderAndFilenameManagement.determineDestination(
-                        file,
-                        activeFile,
-                        selectedConversionPreset,
-                        selectedFilenamePreset,
-                        selectedFolderPreset
-                    ));
-                } catch (error) {
-                    const errorMessage = error instanceof Error ? error.message : String(error);
-                    console.error("Error determining destination and filename:", errorMessage);
-                    new Notice(`Failed to determine destination or filename for "${file.name}". Check console for details.`);
-                    return; // Resolve this promise
-                }
-
-                // Step 3.3: Handle Filename Conflicts
-                // - Check for filename conflicts and apply conflict resolution rules.
-                const fullPath = `${destinationPath}/${newFilename}`;
-                let existingFile = this.app.vault.getAbstractFileByPath(fullPath);
-                let skipFurtherProcessing = false;
-
-                if (
-                    selectedFilenamePreset &&
-                    this.folderAndFilenameManagement.shouldSkipRename(
-                        file.name,
-                        selectedFilenamePreset
-                    )
-                ) {
-                    new Notice(
-                        `Skipped renaming/conversion of image "${file.name}" due to skip pattern match.`
-                    );
-                    skipFurtherProcessing = true;
-                } else if (
-                    selectedFilenamePreset &&
-                    selectedFilenamePreset.conflictResolution === "increment"
-                ) {
-                    try {
-                        newFilename = await this.folderAndFilenameManagement.handleNameConflicts(
-                            destinationPath,
-                            newFilename,
-                            "increment"
-                        );
-                        existingFile = this.app.vault.getAbstractFileByPath(
-                            `${destinationPath}/${newFilename}`
-                        );
-                    } catch (error) {
-                        const errorMessage = error instanceof Error ? error.message : String(error);
-                        console.error("Error handling filename conflicts:", errorMessage);
-                        new Notice(`Error incrementing filename for "${file.name}". Check console for details.`);
-                        return; // Resolve this promise
-                    }
-                }
-
-                const newFullPath = this.folderAndFilenameManagement.combinePath(destinationPath, newFilename);
-
-                // Step 3.4: Reject unsafe paths before creating folders or writing the image.
-                if (!this.validateAttachmentPath(newFullPath)) {
-                    return;
+                const existingFile = this.app.vault.getAbstractFileByPath(newPath);
+                if (existingFile instanceof TFile && conflictMode === 'reuse') {
+                    await this.insertLinkAtCursorPosition(editor, existingFile.path, cursor, selectedLinkFormatPreset, selectedResizePreset, isImage);
+                    continue;
                 }
 
                 try {
                     await this.folderAndFilenameManagement.ensureFolderExists(destinationPath);
                 } catch (error) {
-                    const errorMessage = error instanceof Error ? error.message : String(error);
-                    if (!errorMessage.startsWith('Folder already exists')) {
-                        console.error("Error creating folder:", errorMessage);
-                        new Notice(`Failed to create folder "${destinationPath}". Check console for details.`);
-                        return; // Resolve this promise
-                    }
+                    if (!(error instanceof Error) || !error.message.startsWith('Folder already exists')) throw error;
                 }
 
-                // Step 3.5: Process, Reuse, or Skip
-                if (!skipFurtherProcessing) {
-                    // Step 3.5.1: Reuse Existing File (if applicable)
-                    // - If the file exists and the preset is set to "reuse," insert a link to the existing file.
-                    if (existingFile && selectedFilenamePreset && selectedFilenamePreset.conflictResolution === "reuse") {
-                        try {
-                            await this.insertLinkAtCursorPosition(editor, existingFile.path, cursor, selectedLinkFormatPreset, selectedResizePreset);
-                        } catch (error) {
-                            const errorMessage = error instanceof Error ? error.message : String(error);
-                            console.error("Failed to insert link for reused file:", errorMessage);
-                            new Notice(`Failed to insert link for "${existingFile.name}". Check console for details.`);
-                        }
-                        return;
-                    }
-
-                    // Step 3.5.2: Check for Skipped Conversion BEFORE Processing
-                    // - Check if the current file matches a skip pattern in the conversion preset.
-                    // - If it matches, skip image processing entirely.
-                    if (selectedConversionPreset && this.folderAndFilenameManagement.shouldSkipConversion(file.name, selectedConversionPreset)) {
-                        new Notice(`Skipped conversion of image "${file.name}" due to skip pattern match in the conversion preset.`);
-
-                        // Save the original file directly to the vault without any processing.
-                        // const originalSize = file.size;
-                        const fileBuffer = await file.arrayBuffer();
-                        // Vault.createBinary returns a TFile or throws on failure (no null result).
-                        this.selfCreatedPaths.add(newFullPath);
-                        const tfile = await this.app.vault.createBinary(newFullPath, fileBuffer);
-
-                        // Insert a link to the newly created (unprocessed) file.
-                        try {
-                            await this.insertLinkAtCursorPosition(editor, tfile.path, cursor, selectedLinkFormatPreset, selectedResizePreset);
-                        } catch (error) {
-                            const errorMessage = error instanceof Error ? error.message : String(error);
-                            console.error("Failed to insert link for skipped conversion:", errorMessage);
-                            new Notice(`Failed to insert link for "${file.name}". Check console for details.`);
-                        }
-                    } else {
-                        // Step 3.5.3: Process the Image (ONLY if not skipped)
-                        // - Process the image using the selected or default settings.
-                        try {
-                            const originalSize = file.size;
-                            this.processedImage = await this.imageProcessor.processImage(
-                                file,
-                                selectedConversionPreset
-                                    ? selectedConversionPreset.outputFormat
-                                    : this.settings.outputFormat,
-                                selectedConversionPreset
-                                    ? selectedConversionPreset.quality / 100
-                                    : this.settings.quality / 100,
-                                selectedConversionPreset
-                                    ? selectedConversionPreset.colorDepth
-                                    : this.settings.colorDepth,
-                                selectedConversionPreset
-                                    ? selectedConversionPreset.resizeMode
-                                    : this.settings.resizeMode,
-                                selectedConversionPreset
-                                    ? selectedConversionPreset.desiredWidth
-                                    : this.settings.desiredWidth,
-                                selectedConversionPreset
-                                    ? selectedConversionPreset.desiredHeight
-                                    : this.settings.desiredHeight,
-                                selectedConversionPreset
-                                    ? selectedConversionPreset.desiredLongestEdge
-                                    : this.settings.desiredLongestEdge,
-                                selectedConversionPreset
-                                    ? selectedConversionPreset.enlargeOrReduce
-                                    : this.settings.enlargeOrReduce,
-                                selectedConversionPreset
-                                    ? selectedConversionPreset.allowLargerFiles
-                                    : this.settings.allowLargerFiles,
-                                selectedConversionPreset, // Pass preset to ImageProcessor
-                                this.settings
-                            );
-
-                            let tfile: TFile;
-                            // Step 3.5.4: Create the Image File in Vault
-                            // - Create the new image file in the Obsidian vault using `createBinary`.
-                            // - Show space savings notification
-                            // Check if processed image is larger than original + minimum savings
-                            const minSavingsKB = (typeof (selectedConversionPreset?.minimumCompressionSavingsInKB ?? this.settings.minimumCompressionSavingsInKB) === 'number'
-                                && (selectedConversionPreset?.minimumCompressionSavingsInKB ?? this.settings.minimumCompressionSavingsInKB) >= 0)
-                                ? (selectedConversionPreset?.minimumCompressionSavingsInKB ?? this.settings.minimumCompressionSavingsInKB)
-                                : 30;
-                            const shouldRevertIfLarger = selectedConversionPreset?.revertToOriginalIfLarger
-                                ?? this.settings.revertToOriginalIfLarger;
-
-                            if (shouldRevertIfLarger && this.processedImage.byteLength + (minSavingsKB * 1024) > originalSize) {
-                                // User wants to revert AND processed image is larger
-                                this.showSizeComparisonNotification(originalSize, this.processedImage.byteLength);
-                                new Notice(`Using original image for "${file.name}" because size reduction was less than ${minSavingsKB} KB.`);
-
-                                const fileBuffer = await file.arrayBuffer();
-                                this.selfCreatedPaths.add(newFullPath);
-                                tfile = await this.app.vault.createBinary(newFullPath, fileBuffer);
-                            } else {
-                                // Processed image is smaller OR user doesn't want to revert
-                                this.showSizeComparisonNotification(originalSize, this.processedImage.byteLength);
-                                this.selfCreatedPaths.add(newFullPath);
-                                tfile = await this.app.vault.createBinary(newFullPath, this.processedImage);
-                            }
-
-                            // Step 3.5.5: Insert Link into Editor
-                            // - Insert the link to the new image into the editor.
-                            try {
-                                await this.insertLinkAtCursorPosition(editor, tfile.path, cursor, selectedLinkFormatPreset, selectedResizePreset);
-                            } catch (error) {
-                                const errorMessage = error instanceof Error ? error.message : String(error);
-                                console.error("Failed to insert link after processing:", errorMessage);
-                                new Notice(`Failed to insert link for "${file.name}". Check console for details.`);
-                            }
-                        } catch (error) {
-                            // Step 3.5.6: Handle Image Processing Errors
-                            // - Handle errors during image processing.
-                            const errorMessage = error instanceof Error ? error.message : String(error);
-                            console.error("Image processing failed:", errorMessage);
-                            if (error instanceof Error) {
-                                if (error.message.includes("File already exists")) {
-                                    new Notice(`Failed to process image: File "${newFilename}" already exists.`);
-                                } else if (error.message.includes("Invalid input file type")) {
-                                    new Notice(`Failed to process image: Invalid input file type for "${file.name}".`);
-                                } else {
-                                    new Notice(`Failed to process image "${file.name}": ${error.message}. Check console for details.`);
-                                }
-                            } else {
-                                new Notice(`Failed to process image "${file.name}". Check console for details.`);
-                            }
-                            return; // Resolve this promise
-                        }
-                    }
+                let bytes: ArrayBuffer;
+                if (preserveOriginal) {
+                    bytes = await file.arrayBuffer();
                 } else {
-                    // Step 3.6: Handle Skipped Processing
-                    // - If skipping, insert a link to an existing file or do nothing.
-                    if (existingFile) {
-                        try {
-                            await this.insertLinkAtCursorPosition(editor, existingFile.path, cursor, selectedLinkFormatPreset, selectedResizePreset);
-                        } catch (error) {
-                            const errorMessage = error instanceof Error ? error.message : String(error);
-                            console.error("Failed to insert link for skipped processing:", errorMessage);
-                            new Notice(`Failed to insert link for "${existingFile.name}". Check console for details.`);
-                        }
+                    bytes = await this.convertImportedImage(file, selectedConversionPreset);
+                    this.showSizeComparisonNotification(file.size, bytes.byteLength);
+                    const savings = selectedConversionPreset?.minimumCompressionSavingsInKB ?? this.settings.minimumCompressionSavingsInKB;
+                    const minSavingsKB = typeof savings === 'number' && savings >= 0 ? savings : 30;
+                    const revertIfLarger = selectedConversionPreset?.revertToOriginalIfLarger ?? this.settings.revertToOriginalIfLarger;
+                    if (revertIfLarger && bytes.byteLength + minSavingsKB * 1024 > file.size) {
+                        new Notice(`Using original image for "${file.name}" because size reduction was less than ${minSavingsKB} KB.`);
+                        bytes = await file.arrayBuffer();
                     }
                 }
-            } catch (error) {
-                // Step 3.7: Handle Unexpected Errors
-                const errorMessage = error instanceof Error ? error.message : String(error);
-                console.error("An unexpected error occurred:", errorMessage);
-                new Notice('An unexpected error occurred. Check console for details.');
-            } finally {
-                // Clear memory after processing
-                this.clearMemory();
-            }
-        });
 
-        // Step 4: Wait for All Promises to Complete
-        // - Wait for all file processing promises to settle.
-        await Promise.all(filePromises);
+                const imported = await this.createImportedAttachment(newPath, bytes);
+                await this.insertLinkAtCursorPosition(editor, imported.path, cursor, selectedLinkFormatPreset, selectedResizePreset, isImage);
+            } catch (error) {
+                console.error('Failed to import attachment:', error);
+                const message = error instanceof Error ? error.message : String(error);
+                new Notice(`Failed to import "${file.name}": ${message}`);
+            }
+        }
 
         if (this.settings.enableImageCaptions) {
             this.captionManager?.refresh();
+        }
+    }
+
+    private convertImportedImage(file: File, preset?: ConversionPreset): Promise<ArrayBuffer> {
+        return this.imageProcessor.processImage(
+            file,
+            preset?.outputFormat ?? this.settings.outputFormat,
+            (preset?.quality ?? this.settings.quality) / 100,
+            preset?.colorDepth ?? this.settings.colorDepth,
+            preset?.resizeMode ?? this.settings.resizeMode,
+            preset?.desiredWidth ?? this.settings.desiredWidth,
+            preset?.desiredHeight ?? this.settings.desiredHeight,
+            preset?.desiredLongestEdge ?? this.settings.desiredLongestEdge,
+            preset?.enlargeOrReduce ?? this.settings.enlargeOrReduce,
+            preset?.allowLargerFiles ?? this.settings.allowLargerFiles,
+            preset,
+            this.settings
+        );
+    }
+
+    private async createImportedAttachment(path: string, data: ArrayBuffer): Promise<TFile> {
+        this.selfCreatedPaths.add(path);
+        try {
+            return await this.app.vault.createBinary(path, data);
+        } catch (error) {
+            this.selfCreatedPaths.delete(path);
+            throw error;
         }
     }
 
@@ -1573,7 +972,8 @@ export default class ImageConverterPlugin extends Plugin {
         linkPath: string,
         cursor: EditorPosition,
         selectedLinkFormatPreset?: LinkFormatPreset,
-        selectedResizePreset?: NonDestructiveResizePreset
+        selectedResizePreset?: NonDestructiveResizePreset,
+        isImage = true
     ) {
         const activeFile = this.app.workspace.getActiveFile();
 
@@ -1589,13 +989,24 @@ export default class ImageConverterPlugin extends Plugin {
         let formattedLink: string;
         try {
             // Await the result of formatLink
-            formattedLink = await this.linkFormatter.formatLink(
-                linkPath, // Pass the original linkPath
-                linkFormatPresetToUse?.linkFormat || "wikilink",
-                linkFormatPresetToUse?.pathFormat || "shortest",
-                activeFile,
-                resizePresetToUse // Now using the selected resize preset
-            );
+            if (!isImage) {
+                const attachment = this.app.vault.getAbstractFileByPath(linkPath);
+                if (!(attachment instanceof TFile)) throw new Error(`No file found at path: ${linkPath}`);
+                formattedLink = this.app.fileManager.generateMarkdownLink(attachment, activeFile?.path ?? "");
+                // Keep Obsidian's drag/drop embedding behavior for PDFs and playable media.
+                const canEmbed = /^(pdf|flac|m4a|mp3|ogg|wav|webm|3gp|mkv|mov|mp4|ogv)$/i.test(attachment.extension);
+                if (canEmbed && !formattedLink.startsWith("!")) {
+                    formattedLink = `!${formattedLink}`;
+                }
+            } else {
+                formattedLink = await this.linkFormatter.formatLink(
+                    linkPath,
+                    linkFormatPresetToUse?.linkFormat || "wikilink",
+                    linkFormatPresetToUse?.pathFormat || "shortest",
+                    activeFile,
+                    resizePresetToUse
+                );
+            }
 
             // ----- FRONT or BACK ---------
             // Insert the link at the saved cursor position
@@ -1612,13 +1023,14 @@ export default class ImageConverterPlugin extends Plugin {
             }
         } catch (error) {
             const errorMessage = error instanceof Error ? error.message : String(error);
-            console.error('Failed to insert image link:', errorMessage);
-            new Notice('Failed to insert image link. Check console for details.');
+            console.error('Failed to insert attachment link:', errorMessage);
+            new Notice('Failed to insert attachment link. Check console for details.');
             return;
         }
 
         // Apply default alignment if enabled
         if (
+            isImage &&
             this.settings.isImageAlignmentEnabled &&
             this.settings.imageAlignmentDefaultAlignment &&
             this.settings.imageAlignmentDefaultAlignment !== 'none' &&
@@ -1689,18 +1101,4 @@ export default class ImageConverterPlugin extends Plugin {
         return preset;
     }
 
-    private clearMemory() {
-        // Clear the processed image buffer
-        if (this.processedImage) {
-            this.processedImage = null;
-        }
-
-        // Following might be pointless, but lets do it still  - clear any ArrayBuffers or Blobs in memory
-        if (this.temporaryBuffers) {
-            for (let i = 0; i < this.temporaryBuffers.length; i++) {
-                this.temporaryBuffers[i] = null;
-            }
-            this.temporaryBuffers = [];
-        }
-    }
 }

@@ -8,15 +8,14 @@ import { Platform } from 'obsidian';
  * 构造一个包含活动笔记 + 一张已创建图片的测试环境。
  * 返回 app、note、img 以及注册的 create handler。
  */
-function setup() {
+function setup(filename = 'pasted.png', bytes = new ArrayBuffer(0)) {
   const note = fakeTFile({ path: 'Notes/n.md', name: 'n.md', extension: 'md' });
-  const img = fakeTFile({ path: 'attachments/pasted.png', name: 'pasted.png', extension: 'png' });
-  const vault = fakeVault({ files: [note, img] }) as any;
+  const img = fakeTFile({ path: `attachments/${filename}` });
+  const vault = fakeVault({ files: [note, img], binaryContents: new Map([[img.path, bytes]]) }) as any;
   const metadataCache = {
-    // 链接证据：活动笔记包含指向 pasted.png 的链接
     getFileCache: vi.fn(() => ({
       links: [
-        { link: 'pasted.png', original: '![[pasted.png]]', position: { start: { line: 0, col: 0 }, end: { line: 0, col: 14 } } }
+        { link: filename, original: `![[${filename}]]` }
       ],
       embeds: []
     })),
@@ -29,6 +28,7 @@ function setup() {
   } as any;
   const app = fakeApp({ vault, metadataCache }) as any;
   (app.workspace.getActiveFile as any) = vi.fn(() => note);
+  app.fileManager.renameFile.mockImplementation((file: typeof img, path: string) => vault.rename(file, path));
 
   const plugin = new ImageConverterPlugin(app, fakePluginManifest({ id: 'image-converter' }));
   vi.spyOn(plugin as any, 'loadData').mockResolvedValue(undefined);
@@ -82,14 +82,45 @@ describe('CreateHandler: 命令面板插入附件触发的处理（create 兜底
     expect(modifyArg.path).toBe(newPath);
   });
 
-  it('Given 非图片文件, When create 事件触发, Then 不处理', async () => {
+  it.each([
+    { filename: 'animation.GIF', extension: '.GIF', skipConversionPatterns: '' },
+    { filename: 'animation.gif', extension: '.gif', skipConversionPatterns: '*.gif' },
+    { filename: 'report.pdf', extension: '.pdf', skipConversionPatterns: '' },
+    { filename: 'archive', extension: '', skipConversionPatterns: '' },
+    { filename: 'excluded.png', extension: '.png', skipConversionPatterns: '*.png' },
+  ])('命令插入 $filename 时应用命名预设并保留附件字节', async ({ filename, extension, skipConversionPatterns }) => {
+    const bytes = new Uint8Array([1, 3, 5, 7]).buffer;
+    const { app, img, plugin, createHandler } = setup(filename, bytes);
+    await plugin.onload();
+
+    plugin.settings.filenamePresets = [{
+      name: 'Test filename', customTemplate: 'imported-{notename}', skipRenamePatterns: '', conflictResolution: 'increment',
+    }];
+    plugin.settings.selectedFilenamePreset = 'Test filename';
+    plugin.settings.conversionPresets = [{
+      ...plugin.settings.conversionPresets[0], outputFormat: 'JPEG', skipConversionPatterns,
+    }];
+    plugin.settings.selectedConversionPreset = plugin.settings.conversionPresets[0].name;
+    const processor = vi.spyOn(plugin.imageProcessor, 'processImage');
+    const oldPath = img.path;
+
+    await createHandler(img);
+
+    expect(app.fileManager.renameFile).toHaveBeenCalledWith(img, `attachments/imported-n${extension}`);
+    expect(await app.vault.readBinary(img)).toEqual(bytes);
+    expect(processor).not.toHaveBeenCalled();
+    expect(app.vault.modifyBinary).not.toHaveBeenCalled();
+    expect((plugin as any).processingPaths.has(oldPath)).toBe(false);
+  });
+
+  it('Obsidian 在 Vault 中新建 Markdown 笔记时跳过改名', async () => {
     const { app, note, plugin, createHandler } = setup();
     await plugin.loadSettings();
     await plugin.onload();
 
     const detSpy = vi.spyOn((plugin as any).folderAndFilenameManagement, 'determineDestination');
-    const txt = fakeTFile({ path: 'attachments/notes.txt', name: 'notes.txt', extension: 'txt' });
-    await createHandler(txt);
+    const document = fakeTFile({ path: 'attachments/notes.md' });
+    await createHandler(document);
 
     expect(detSpy).not.toHaveBeenCalled();
   });
@@ -132,17 +163,18 @@ describe('CreateHandler: 命令面板插入附件触发的处理（create 兜底
     expect((plugin as any).selfCreatedPaths.has(img.path)).toBe(false);
   });
 
-  it('Given 活动笔记没有引用该文件, When create 事件触发, Then 不处理（链接证据过滤）', async () => {
-    const { app, note, plugin, createHandler } = setup();
+  it('活动笔记只引用同名但扩展名不同的文件时，不重命名新附件', async () => {
+    const { app, img, plugin, createHandler } = setup('report.pdf');
     await plugin.loadSettings();
     await plugin.onload();
 
-    (app.metadataCache.getFileCache as any) = vi.fn(() => ({ links: [], embeds: [] }));
+    app.metadataCache.getFileCache.mockReturnValue({ links: [{ link: 'report.txt' }], embeds: [] });
+    app.metadataCache.getFirstLinkpathDest.mockReturnValue(null);
     const detSpy = vi.spyOn((plugin as any).folderAndFilenameManagement, 'determineDestination');
 
     vi.useFakeTimers();
-    const promise = createHandler(note);
-    await vi.advanceTimersByTimeAsync(300);
+    const promise = createHandler(img);
+    await vi.advanceTimersByTimeAsync(3000);
     await promise;
 
     expect(detSpy).not.toHaveBeenCalled();

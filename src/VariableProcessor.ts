@@ -1,6 +1,7 @@
 // VariableProcessor.ts
 import { App, FileSystemAdapter, TFile, moment as obsidianMomentModule } from "obsidian";
 import { ImageConverterSettings } from "./ImageConverterSettings";
+import { SupportedImageFormats } from "./SupportedImageFormats";
 
 type MomentModule = typeof import('moment');
 // Obsidian exports `moment`, but the upstream typings can treat it as non-callable in TS5.9.
@@ -22,11 +23,14 @@ export interface VariableInfo {
 export class VariableProcessor {
 
     private counters: Map<string, number> = new Map();
+    private readonly supportedImageFormats: SupportedImageFormats;
 
     constructor(
         private app: App,
         private settings: ImageConverterSettings
-    ) { }
+    ) {
+        this.supportedImageFormats = new SupportedImageFormats(app);
+    }
 
     // Updated list of all available variables
     private allVariables: VariableInfo[] = [
@@ -627,8 +631,9 @@ export class VariableProcessor {
             }
         } else {
             // File is a File object (dragged/pasted)
-            variables["{imagename}"] = file.name.substring(0, file.name.lastIndexOf("."));
-            variables["{filetype}"] = file.name.substring(file.name.lastIndexOf(".") + 1);
+            const extensionStart = file.name.lastIndexOf(".");
+            variables["{imagename}"] = extensionStart > 0 ? file.name.slice(0, extensionStart) : file.name;
+            variables["{filetype}"] = extensionStart > 0 ? file.name.slice(extensionStart + 1) : "";
 
             // Get file size directly from the File object
             variables["{sizeb}"] = file.size.toString();
@@ -637,8 +642,9 @@ export class VariableProcessor {
 
             // --- Image Metadata (for File) ---
             // ADD THIS CHECK HERE:
-            const fileExtension = file.name.split('.').pop()?.toLowerCase() || '';
-            if (!['heic', 'heif', 'tiff', 'tif'].includes(fileExtension)) {
+            const fileExtension = variables["{filetype}"].toLowerCase();
+            if (this.supportedImageFormats.isSupported(file.type, file.name) &&
+                !['heic', 'heif', 'tiff', 'tif'].includes(fileExtension)) {
                 try {
                     const imgData = await this.getImageMetadata(file);
                     Object.assign(variables, imgData);

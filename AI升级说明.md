@@ -1,6 +1,6 @@
 # Obsidian Image Converter Pro AI 升级说明
 
-最近更新：2026-08-18（同步上游 1.4.6 后重构）
+最近更新于 2026-12-08，复核 Windows 开发环境和验证基线。
 
 ## 文档目的
 
@@ -107,14 +107,13 @@
 
 - `registerVaultCreateHandler`：注册常驻 `vault.on('create')`（桌面 + 移动都注册）
 - `handleFileCreated`：**四重过滤** → 共享管道处理 → 重命名/写回
-  1. 支持格式 + 非 neverProcess
+  1. 排除 Markdown、Canvas、Bases 文档和 `neverProcessFilenames` 命中项，其他附件才进入导入流程
   2. `isSyncPath`（排除 git/syncthing/remotely-save 等同步工具路径）
-  3. `selfCreatedPaths`（排除插件自身 drop/paste 路径创建的 `createBinary`——**drop/paste 6 处 `createBinary` 调用前必须 `selfCreatedPaths.add(newFullPath)`**）
+  3. `selfCreatedPaths`（`createImportedAttachment()` 写入前标记路径，避免 drop/paste 创建的附件再被兜底处理）
   4. 链接证据：当前活动笔记是否引用该文件，**轮询等待**（每 150ms 一次、最长 3 秒）
-- `noteReferencesFile`：两级链接匹配——`getFirstLinkpathDest` 精确解析，失败降级为链接文本包含 basename/name（中文文件名可命中）
-- `getSelectedPresets`：从 drop/paste 抽取的共享预设选择（create 兜底独立调用；drop/paste 仍各自内联等价逻辑）
-- 写回：路径未变 → `modifyBinary`；路径变化 → **`fileManager.renameFile`（Obsidian 原生同步所有笔记引用）** + `modifyBinary`
-- `processingPaths` 防并发重复处理
+- `noteReferencesFile`：优先使用 `getFirstLinkpathDest` 精确解析，无法解析时仅接受完整文件名或 Vault 路径，可解码 URL 转义字符。
+- `getSelectedPresets()` 供拖放、粘贴和 create 兜底共享。`shouldPreserveImportedFile()` 统一判定 GIF、非转换支持格式及转换排除项，跳过图像处理、保留原始扩展名，继续应用文件名和目录预设。
+- 路径变化时用 **`fileManager.renameFile()`** 交给 Obsidian 更新引用。只有实际进行了转换才调用 `modifyBinary()`。`processingPaths` 用原路径防止并发重复处理。
 
 关键时序坑（实测踩过）：
 
@@ -133,17 +132,20 @@ lint 注意事项：该方法组内 `setTimeout` 用 `window.setTimeout`；`.obs
 git status --short --branch
 git remote -v
 git log --oneline --decorate -n 10
-git tag backup-pre-<上游版本>-merge HEAD   # 合并前打备份 tag，可随时回退
+$targetUpstreamVersion = Read-Host '输入准备同步的上游版本'
+git tag "backup-pre-$targetUpstreamVersion-merge" HEAD   # 创建本地备份标签
 ```
 
 ### 第 1 步：抓取上游并对比
 
+下列命令以上次同步的 1.4.6 为比较基准。后续同步从版本记录确认基准版本。
+
 ```powershell
 git fetch upstream
 git branch -a
-git log --oneline 1.4.3..upstream/main          # 上游改了什么
-git diff --stat 1.4.3 upstream/main -- src/      # 涉及哪些文件
-git diff 1.4.3 HEAD -- src/                      # 本地自定义改了什么
+git log --oneline 1.4.6..upstream/main
+git diff --stat 1.4.6 upstream/main -- src/
+git diff 1.4.6 HEAD -- src/
 ```
 
 ### 第 2 步：三方文件分类（核心合并策略）
@@ -154,7 +156,7 @@ git diff 1.4.3 HEAD -- src/                      # 本地自定义改了什么
 |------|---------|
 | 仅上游改 | `git checkout upstream/main -- <file>` 直接取上游版 |
 | 仅本地改 | 保留本地版（上游未动，天然无冲突） |
-| 两边都改 | **以上游 1.4.6 结构为基底，手动移植本地功能** |
+| 两边都改 | **以目标上游版本的结构为基底，手动移植本地功能** |
 
 历史冲突面最大的文件（两边都改，需要手动合并）：`src/ContextMenu.ts`、`src/ImageResizer.ts`、`src/main.ts`、`src/ImageConverterSettings.ts`、`styles.css`、`tests/integration/ui/ContextMenu.test.ts`、`tests/integration/ui/ImageResizer.test.ts`。
 
@@ -176,26 +178,27 @@ git diff 1.4.3 HEAD -- src/                      # 本地自定义改了什么
 
 ### 第 4 步：验证
 
+在仓库根目录先构建，再运行四项自定义能力对应的测试，以及全量测试和 lint。日常使用的命令见 [项目入门指南](./docs/project/index.md#开发命令)。
+
 ```powershell
-npm run build                                   # 必须通过
-npx vitest run tests/integration/ui/ContextMenu.test.ts
-npx vitest run tests/integration/ui/ImageResizer.test.ts
-npx vitest run tests/integration/main/CreateHandler.test.ts
-npx vitest run tests/unit/links/LinkFormatter.test.ts tests/unit/links/LinkFormatSettings.mapping.test.ts
-npx vitest run                                   # 全量，对照下方"已知基线"
-npm run lint                                     # 对照下方"已知基线"
+npm run build
+npm test -- tests/integration/ui/ContextMenu.test.ts tests/integration/ui/ImageResizer.test.ts tests/integration/main/CreateHandler.test.ts
+npm test -- tests/unit/links/LinkFormatter.test.ts tests/unit/links/LinkFormatSettings.mapping.test.ts
+npm test
+npm run lint
 git diff --check
 ```
 
-## 已知基线（2026-08-18，同步 1.4.6 后实测）
+## Windows 验证基线
 
-升级验证时对照以下基线判断是否回归：
+2026-12-08 在 Windows 使用 Node.js 24.14.1、npm 11.11.0 复核插件 1.4.6。
 
-- `npx vitest run`：**694 通过 / 5 失败**。5 个失败全部在 `tests/unit/pathing/FolderAndFilenameManagement.test.ts` 的 **app:// 资源 URL 测试**——`pathToFileURL` 在 Windows 上给 POSIX 路径加盘符（`app://hash/d:/...`），**上游 Linux CI 才通过，是 Windows 平台固有差异**，涉及文件均为上游原版。**不要为本地通过而改动上游 factories**
-- `npm run build`：成功（版本 1.4.6）
-- `npm run lint`：**21 个 error 为上游原版代码在 `eslint-plugin-obsidianmd` ^0.3.0 下的遗留**（上游 1.4.6 的 lint 修复本身不完整）。要求：**本次改动不新增 error**
+- `npm run build` 通过，生成 `./build/main.js`、`./build/manifest.json`、`./build/styles.css`。
+- 四项自定义能力对应的 5 个测试文件共 212 个用例通过。
+- 全量测试 694 个用例通过、5 个失败。失败都在 `./tests/unit/pathing/FolderAndFilenameManagement.test.ts` 的 POSIX `app://` 用例。测试工厂用 Node.js 的 `pathToFileURL` 转换 POSIX 样例路径，在 Windows 会补上当前盘符。两次全量运行均复现相同的 5 处断言失败。
+- `npm run lint` 报 21 个错误、70 个警告。适配后按文件和规则对比差异，避免引入新的错误。
 
-判断回归的黄金法则：先确认失败的文件是上游原版还是本地合并代码——上游原版文件失败多为平台/上游问题，本地合并代码失败才是需要修的回归。
+首轮全量测试还记录到一次预设选择弹窗在 happy-dom 环境拆除后的 `ReferenceError: document is not defined`。随后全量复跑只重现了上述 5 项路径失败，单独运行 `npm test -- tests/integration/modals/PresetSelectionModal.test.ts` 时 10 个用例均通过。
 
 ## 升级后必须确认的结果（统一清单）
 
@@ -212,7 +215,7 @@ git diff --check
 11. 关闭 `enableImageClickZoom` 后点击图片不再打开预览
 12. 关闭 `isImageResizeEnbaled` 后点击放大仍可独立工作
 13. 表格内图片（`.cm-table-widget`）点击不触发 lightbox，保留 Obsidian 原生处理
-14. 命令面板插入附件仍触发重命名/压缩（create 兜底可用）
+14. 拖放、粘贴及命令插入 GIF 或非转换支持附件时，命名预设仍生效，扩展名与文件字节不变。普通图片继续按转换预设处理
 15. 外部同步工具（git/syncthing/remotely-save）创建的文件不被误处理
 16. 相关测试文件全部通过（ContextMenu / ImageResizer / CreateHandler / LinkFormatter）
 17. 项目可以正常构建
@@ -245,10 +248,10 @@ git diff --check
 保留并适配本 fork 全部 4 项自定义能力（非图片附件右键菜单、markdown 相对路径去 ./、
 图片点击放大预览 enableImageClickZoom、命令面板插入附件 create 兜底）。
 
-请执行 `AI升级说明.md` 中的「升级适配工作流程」：先备份（git tag backup-pre-<版本>-merge），
+请执行 `AI升级说明.md` 中的「升级适配工作流程」：先按第 0 步创建本地备份标签，
 抓取上游并对比，按三方文件分类法合并（仅上游改→checkout 上游；仅本地改→保留；
 两边都改→以上游结构为基底手动移植本地功能），然后对「自定义能力总表」逐项核对并移植，
-最后运行第 4 步验证命令并对照「已知基线」判断是否回归。完成后按「交付时应输出什么」汇报。
+最后运行第 4 步验证命令并对照「Windows 验证基线」判断是否回归。完成后按「交付时应输出什么」汇报。
 ```
 
 ---
@@ -261,6 +264,7 @@ git diff --check
 | 2026-06-04 | lightbox 支持拖动平移；遮罩改浅（0.86→0.58） | `src/ImageResizer.ts`、`styles.css`、`ImageResizer.test.ts` | ImageResizer 测试 + build |
 | 2026-08-18 | 命令面板插入附件 create 兜底（四重过滤 + 轮询链接证据） | `src/main.ts`、`tests/integration/main/CreateHandler.test.ts` | 全量 645 测试 + build |
 | 2026-08-18 | 同步上游 1.4.6：popout 支持 / Obsidian 1.13 交互恢复 / Windows MAX_PATH 安全 / 事件生命周期治理；4 项能力全部保留 | ContextMenu、ImageResizer、main、ImageConverterSettings、styles、manifest/package/versions 等 43 个文件 | 全量 694 过 / 5 失败（Windows app:// 平台差异）+ build 1.4.6 |
+| 2026-12-08 | GIF、非转换支持或被转换预设排除的附件按命名预设导入，保留原始字节和扩展名 | `src/main.ts`、`src/FolderAndFilenameManagement.ts`、`src/VariableProcessor.ts` | `AttachmentImport.test.ts`、`CreateHandler.test.ts`、生产构建 |
 
 ### 2026-08-18 同步 1.4.6 详情（本次合并要点备忘）
 
